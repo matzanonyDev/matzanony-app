@@ -1,0 +1,307 @@
+name: Build APK
+
+on:
+  push:
+    paths:
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
+      - name: Detect native runtime
+        run: |
+          if [ -f builder.json ]; then
+            RT=$(jq -r ".runtime // empty" builder.json)
+            if [ "$RT" = "python" ] || [ "$RT" = "java" ]; then echo "NATIVE=true" >> "$GITHUB_ENV"; echo "runtime native: $RT"; fi
+            if [ "$RT" = "gradle" ]; then
+              J=$(jq -r ".jdk // empty" builder.json); T=$(jq -r ".gradleTask // empty" builder.json)
+              case "$J" in 11|17|21) ;; *) J=17 ;; esac
+              if [ -z "$T" ]; then T=assembleDebug; fi
+              echo "NATIVE=true" >> "$GITHUB_ENV"; echo "GRADLE_OWN=true" >> "$GITHUB_ENV"
+              echo "GRADLE_JDK=$J" >> "$GITHUB_ENV"; echo "GRADLE_TASK=$T" >> "$GITHUB_ENV"
+              echo "proyek Android Studio: task=$T jdk=$J"
+            fi
+          fi
+
+      - name: Merge parts & extract ZIP if present
+        run: |
+          if ls zipparts/part-* >/dev/null 2>&1; then
+            cat zipparts/part-* > www.zip
+            ls -la www.zip; rm -rf zipparts
+          fi
+          SRCK=""; RTZ=""
+          if [ -f builder.json ]; then SRCK=$(jq -r ".source // empty" builder.json); RTZ=$(jq -r ".runtime // empty" builder.json); fi
+          if [ -f www.zip ] && [ "$SRCK" = "zip" ] && [ -n "$RTZ" ] && [ "$RTZ" != "static" ]; then
+            rm -rf srcrepo srctmp www; mkdir -p srctmp
+            unzip -q www.zip -d srctmp -x "__MACOSX/*" "*.DS_Store"
+            N=$(ls -A srctmp | wc -l)
+            ONE=$(ls -A srctmp | head -n1)
+            if [ "$N" = "1" ] && [ -d "srctmp/$ONE" ] && [ "$ONE" != "src" ]; then mv "srctmp/$ONE" srcrepo; else mv srctmp srcrepo; fi
+            rm -rf srctmp www.zip
+            echo "ZIP backend ($RTZ) diekstrak ke srcrepo"; ls -A srcrepo | head -n 30
+          elif [ -f www.zip ]; then
+            rm -rf www www-tmp
+            mkdir -p www-tmp
+            unzip -q www.zip -d www-tmp -x "__MACOSX/*" "*.DS_Store"
+            IDX=$(find www-tmp -maxdepth 3 -type f -name index.html | head -n1)
+            if [ -z "$IDX" ]; then echo "index.html tidak ditemukan di ZIP"; ls -R www-tmp; exit 1; fi
+            ROOT=$(dirname "$IDX")
+            if [ "$ROOT" = "www-tmp" ]; then
+              mkdir www && cp -r www-tmp/. www/
+            else
+              mv "$ROOT" www
+            fi
+            rm -rf www-tmp
+            ls -la www
+          fi
+
+      - name: Fetch repo source & prepare www (repo mode)
+        run: |
+          if [ ! -f builder.json ]; then echo "bukan mode repo - dilewati"; exit 0; fi
+          ROOT=$PWD
+          jqv() { jq -r ".$1 // empty" builder.json; }
+          REPO=$(jqv repo); REF=$(jqv ref); SUB=$(jqv subdir); RUNTIME=$(jqv runtime)
+          BUILD=$(jqv build); OUT=$(jqv outdir); ENTRY=$(jqv entry); MAIN=$(jqv nodeMain)
+          PYE=$(jqv pyEntry); JMAIN=$(jqv javaMain)
+          export GIT_TERMINAL_PROMPT=0
+          SRCK=$(jqv source)
+          if [ "$SRCK" = "zip" ]; then
+            test -d srcrepo || { echo "Isi ZIP tidak ditemukan (srcrepo)"; exit 1; }
+            rm -rf www
+          else
+            rm -rf srcrepo www
+            BR=""; if [ -n "$REF" ]; then BR="--branch $REF"; fi
+            git clone --depth 1 $BR "https://github.com/$REPO.git" srcrepo || { echo "Gagal clone $REPO (pastikan repo PUBLIK dan branch benar; repo privat gunakan mode ZIP)"; exit 1; }
+          fi
+          SRC="$ROOT/srcrepo"; if [ -n "$SUB" ]; then SRC="$ROOT/srcrepo/$SUB"; fi
+          test -d "$SRC" || { echo "Subfolder $SUB tidak ada di repo"; exit 1; }
+          cd "$SRC"
+          if [ "$RUNTIME" = "gradle" ]; then
+            GR=""
+            if [ -f settings.gradle ] || [ -f settings.gradle.kts ] || [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+              GR="."
+            else
+              F=$(find . -maxdepth 3 -type f -name "settings.gradle*" | head -n1)
+              if [ -n "$F" ]; then GR=$(dirname "$F"); fi
+            fi
+            test -n "$GR" || { echo "Proyek Android Studio (settings.gradle / build.gradle) tidak ditemukan"; ls; exit 1; }
+            NAT="$ROOT/android-native"
+            rm -rf "$NAT"; mkdir -p "$NAT"
+            tar -C "$GR" --exclude=.git --exclude=.gradle --exclude=.idea -cf - . | tar -C "$NAT" -xf -
+            echo "sdk.dir=$ANDROID_HOME" > "$NAT/local.properties"
+            if [ -f "$NAT/gradle.properties" ]; then
+              grep -v "org.gradle.java.home" "$NAT/gradle.properties" > "$NAT/gp.tmp" || true
+              mv "$NAT/gp.tmp" "$NAT/gradle.properties"
+            fi
+            du -sh "$NAT"; ls "$NAT"
+          elif [ "$RUNTIME" = "python" ] || [ "$RUNTIME" = "java" ]; then
+            NAT="$ROOT/android-native"
+            rm -rf "$NAT"; mkdir -p "$NAT"
+            cp -r "$ROOT/native/." "$NAT/"
+            APP="$NAT/app"
+            if [ "$RUNTIME" = "python" ]; then
+              mkdir -p "$APP/src/main/assets/pyapp"
+              tar --exclude=.git --exclude=venv --exclude=.venv --exclude=__pycache__ --exclude=node_modules -cf - . | tar -C "$APP/src/main/assets/pyapp" -xf -
+              case "$PYE" in
+                *:*) ;;
+                *) test -f "$APP/src/main/assets/pyapp/${PYE:-app.py}" || { echo "File Python ${PYE:-app.py} tidak ditemukan di repo"; ls "$APP/src/main/assets/pyapp"; exit 1; } ;;
+              esac
+              if [ -f requirements.txt ]; then cp requirements.txt "$APP/requirements.txt"; else : > "$APP/requirements.txt"; fi
+              echo "" >> "$APP/requirements.txt"
+              if ! grep -qi "^flask" "$APP/requirements.txt"; then echo flask >> "$APP/requirements.txt"; fi
+              cat "$APP/requirements.txt"
+            else
+              test -d src/main/java || { echo "src/main/java tidak ada di repo (struktur Gradle/Maven standar diperlukan)"; ls; exit 1; }
+              mkdir -p "$APP/src/main/java"
+              cp -r src/main/java/. "$APP/src/main/java/"
+              if [ -d src/main/resources ]; then mkdir -p "$APP/src/main/resources"; cp -r src/main/resources/. "$APP/src/main/resources/"; fi
+              if [ -d src/main/assets ]; then mkdir -p "$APP/src/main/assets"; cp -r src/main/assets/. "$APP/src/main/assets/"; fi
+              echo "Main class: $JMAIN"
+            fi
+            du -sh "$NAT"
+          elif [ "$RUNTIME" = "node" ]; then
+            if [ -f package.json ]; then
+              if [ -n "$BUILD" ]; then
+                npm install
+                sh -c "$BUILD"
+                npm prune --omit=dev
+              else
+                npm install --omit=dev
+              fi
+            fi
+            mkdir -p "$ROOT/www/nodejs-project"
+            tar --exclude=.git -cf - . | tar -C "$ROOT/www/nodejs-project" -xf -
+            cp "$ROOT/extra/bm-main.js" "$ROOT/extra/appconfig.json" "$ROOT/www/nodejs-project/"
+            cp "$ROOT/extra/boot.html" "$ROOT/www/boot.html"
+            test -f "$ROOT/www/nodejs-project/$MAIN" || { echo "File utama $MAIN tidak ditemukan"; ls "$ROOT/www/nodejs-project"; exit 1; }
+            du -sh "$ROOT/www/nodejs-project"
+          else
+            if [ -n "$BUILD" ]; then
+              if [ -f package.json ]; then
+                if [ -f package-lock.json ]; then npm ci; else npm install; fi
+              fi
+              sh -c "$BUILD"
+            fi
+            D="."; if [ -n "$OUT" ]; then D="$OUT"; fi
+            test -d "$D" || { echo "Folder output $D tidak ada"; ls; exit 1; }
+            mkdir -p "$ROOT/www"
+            tar -C "$D" --exclude=.git --exclude=node_modules -cf - . | tar -C "$ROOT/www" -xf -
+            cp "$ROOT/extra/appconfig.js" "$ROOT/extra/appconfig.json" "$ROOT/www/"
+            test -f "$ROOT/www/$ENTRY" || { echo "File awal $ENTRY tidak ditemukan di hasil build"; ls -R "$ROOT/www" | head -n 60; exit 1; }
+          fi
+          cd "$ROOT"; rm -rf srcrepo
+          if [ -d www ]; then ls -la www; fi
+
+      - name: Verify www
+        if: env.NATIVE != 'true'
+        run: test -d www || { echo "folder www tidak ada"; exit 1; }
+
+      - name: Install CMake for Node runtime
+        run: |
+          if [ -f builder.json ] && [ "$(jq -r .runtime builder.json)" = "node" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;3.22.1" "cmake;3.10.2.4988404" >/dev/null 2>&1 || true
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;32.0.0" "platforms;android-32" "platforms;android-33" >/dev/null 2>&1 || echo "PERINGATAN: build-tools 32 gagal dipasang"
+            ls "$ANDROID_HOME/build-tools" || true
+          fi
+
+      - name: Install Cordova CLI
+        if: env.NATIVE != 'true'
+        run: npm install -g cordova@12
+
+      - name: Add Android platform
+        if: env.NATIVE != 'true'
+        run: |
+          PV=13; NODE_RT=""
+          if [ -f builder.json ] && [ "$(jq -r .runtime builder.json)" = "node" ]; then PV=11; NODE_RT=1; fi
+          echo "cordova-android $PV"
+          if [ -n "$NODE_RT" ]; then sed -i "/nodejs-mobile-cordova/d" config.xml; fi
+          cordova platform add android@$PV
+          if [ -n "$NODE_RT" ]; then
+            cordova plugin add nodejs-mobile-cordova@0.4.3
+            H=plugins/nodejs-mobile-cordova/install/hooks
+            for F in $(grep -rl "new platformAPI()" "$H" || true); do
+              sed -i "s/new platformAPI()/new platformAPI(\"android\", platformPath)/" "$F"; echo "hook ditambal: $F"
+            done
+          fi
+
+      - name: Install permission helper plugin
+        continue-on-error: true
+        if: env.NATIVE != 'true'
+        run: |
+          if [ -f plugins-local/bm-perms/plugin.xml ]; then
+            cordova plugin add ./plugins-local/bm-perms || { echo "PERINGATAN: plugin izin gagal dipasang - build dilanjutkan tanpa dialog izin runtime"; cordova plugin rm bm-perms 2>/dev/null || true; }
+          else
+            echo "tidak ada plugin izin - dilewati"
+          fi
+
+      - name: List plugins
+        if: env.NATIVE != 'true'
+        run: cordova plugin ls
+
+      - name: Build debug APK
+        if: env.NATIVE != 'true'
+        env:
+          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx4g
+        run: cordova build android --stacktrace
+
+      - name: Setup Python 3.11 (native)
+        if: env.NATIVE == 'true' && env.GRADLE_OWN != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Setup Gradle (native)
+        if: env.NATIVE == 'true' && env.GRADLE_OWN != 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build native debug APK
+        if: env.NATIVE == 'true' && env.GRADLE_OWN != 'true'
+        working-directory: android-native
+        env:
+          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx4g
+        run: gradle assembleDebug --stacktrace --no-daemon
+
+      - name: Setup JDK for Android Studio project
+        if: env.GRADLE_OWN == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ env.GRADLE_JDK }}
+
+      - name: Build Android Studio project (Gradle)
+        if: env.GRADLE_OWN == 'true'
+        working-directory: android-native
+        env:
+          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx4g
+        run: |
+          if [ -f gradlew ]; then
+            sed -i "s/\r$//" gradlew || true
+            chmod +x gradlew
+            ./gradlew $GRADLE_TASK --stacktrace --no-daemon
+          else
+            gradle $GRADLE_TASK --stacktrace --no-daemon
+          fi
+
+      - name: Locate APK
+        if: success()
+        run: |
+          ALL=$(find platforms/android android-native -path "*outputs*" -name "*.apk" 2>/dev/null | grep -v androidTest || true)
+          APK=$(echo "$ALL" | grep -i debug | head -n 1 || true)
+          if [ -z "$APK" ]; then APK=$(echo "$ALL" | head -n 1 || true); fi
+          test -n "$APK" || { echo "APK tidak ditemukan"; exit 1; }
+          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: ${{ env.APK_PATH }}
+
+      - name: Publish to GitHub Release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: APK Build ${{ github.run_number }}
+          body: APK debug otomatis dari Builder Pro+ v10.1
+          files: ${{ env.APK_PATH }}
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          echo "=== JAVA ==="; java -version 2>&1 || true
+          echo "=== SDK ==="; ls "$ANDROID_HOME/platforms" 2>/dev/null || true
+          echo "=== BUILD TOOLS ==="; ls "$ANDROID_HOME/build-tools" 2>/dev/null || true
+          echo "=== CORDOVA ==="; cordova info || true
+# builder-pro build 2026-12-04T15:01:53.664Z
