@@ -1,0 +1,11 @@
+{
+  "name": "bm-perms",
+  "version": "1.0.0",
+  "description": "BmPerms",
+  "cordova": {
+    "id": "bm-perms",
+    "platforms": [
+      "android"
+    ]
+  }
+}
