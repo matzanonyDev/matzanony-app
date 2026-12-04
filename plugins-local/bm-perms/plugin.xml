@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plugin id="bm-perms" version="1.0.0" xmlns="http://apache.org/cordova/ns/plugins/1.0" xmlns:android="http://schemas.android.com/apk/res/android">
+  <name>BmPerms</name>
+  <platform name="android">
+    <config-file target="res/xml/config.xml" parent="/*">
+      <feature name="BmPerms">
+        <param name="android-package" value="com.bm.perms.BmPerms" />
+        <param name="onload" value="true" />
+      </feature>
+    </config-file>
+    <source-file src="src/android/BmPerms.java" target-dir="src/com/bm/perms" />
+  </platform>
+</plugin>
